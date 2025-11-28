@@ -1,0 +1,7 @@
+{
+  "diskFile": "miDiscoDuro.fs",
+  "diskSizeMB": 5,
+  "blockSize": 1024,
+  "inodeSize": 128,
+  "inodesReserved": 1024
+}
