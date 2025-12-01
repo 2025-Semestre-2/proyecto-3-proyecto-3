@@ -1,0 +1,13 @@
+FS_Keingell_Jhonner\File_System.class
+FS_Keingell_Jhonner\File_System$OpenFile.class
+FS_Keingell_Jhonner\CommandShell.class
+FS_Keingell_Jhonner\Disk\DiskConfig.class
+FS_Keingell_Jhonner\Main.class
+FS_Keingell_Jhonner\Inode.class
+FS_Keingell_Jhonner\BitmapIO.class
+FS_Keingell_Jhonner\DirectoryEntry.class
+FS_Keingell_Jhonner\Disk\DiskFormatter.class
+FS_Keingell_Jhonner\File_System_API.class
+FS_Keingell_Jhonner\Bitmap.class
+FS_Keingell_Jhonner\Disk\DiskDriver.class
+FS_Keingell_Jhonner\Superblock.class
