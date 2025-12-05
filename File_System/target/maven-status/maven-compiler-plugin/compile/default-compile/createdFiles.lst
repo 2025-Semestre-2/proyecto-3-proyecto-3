@@ -4,6 +4,7 @@ FS_Keingell_Jhonner\Disk\DiskConfig.class
 FS_Keingell_Jhonner\Main.class
 FS_Keingell_Jhonner\Inode.class
 FS_Keingell_Jhonner\BitmapIO.class
+FS_Keingell_Jhonner\TempOpenFile.class
 FS_Keingell_Jhonner\DirectoryEntry.class
 FS_Keingell_Jhonner\Disk\DiskFormatter.class
 FS_Keingell_Jhonner\File_System_API.class

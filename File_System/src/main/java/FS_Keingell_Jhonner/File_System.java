@@ -1,13 +1,18 @@
 package FS_Keingell_Jhonner;
 
 import FS_Keingell_Jhonner.Disk.DiskDriver;
+import java.awt.Desktop;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.nio.ByteBuffer;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.HashMap;
+
 
 /**
  * File_System - implementación principal del File System (métodos core).
@@ -26,6 +31,8 @@ public class File_System implements File_System_API {
     public Inode[] inodes;    // tabla de inodes en memoria
     private Map<Integer, OpenFile> openFiles = new HashMap<>();
     private int nextFd = 1;
+    private Map<String, TempOpenFile> openedExternalFiles = new HashMap<>();
+
 
     public File_System() {}
 
@@ -161,6 +168,7 @@ public class File_System implements File_System_API {
             // si está abierto, escribir en buffer
             for (OpenFile of : openFiles.values()) {
                 if (of.inodeNumber == ino) {
+                    System.out.println("Yes");
                     of.buffer.write(data);
                     return;
                 }
@@ -334,17 +342,22 @@ public class File_System implements File_System_API {
         int ino = getInodeNumberFromPath(path);
         Inode inode = inodes[ino];
 
-        // Verificar permisos: al abrir para escribir necesitamos write
-        if (!checkPermission(inode, 2, user, group)) { // 2 = write
+        if (!checkPermission(inode, 2, user, group))
             throw new Exception("Permiso denegado para escribir");
-        }
-        // Si quieres permitir lectura también, podrías chequear 4 (read)
 
         if (inode.isDirectory)
             throw new Exception("No se puede abrir un directorio");
 
         int fd = nextFd++;
-        openFiles.put(fd, new OpenFile(ino)); // aquí usamos el constructor con buffer
+
+        OpenFile of = new OpenFile(ino);
+
+        // Cargar contenido existente al buffer, así la edición reemplaza bien
+        byte[] oldContent = readDataFromInode(ino);
+        if (oldContent != null)
+            of.buffer.write(oldContent);
+
+        openFiles.put(fd, of);
         return fd;
     }
 
@@ -648,65 +661,97 @@ public class File_System implements File_System_API {
         saveBitmap(this.disk, sb, bitmap);
     }
 
-    // ---------- Escribir datos en el inode (sobrescribe contenido) ----------
-    public void writeDataToInode(int ino, byte[] data) throws Exception {
-        if (ino < 0 || ino >= inodes.length) throw new IllegalArgumentException("inode inválido");
-        Inode inode = inodes[ino];
-        if (inode == null) throw new Exception("inode no existe");
+/**
+ * Escribe datos en el inode starting at 'writeOffset'.
+ * - Si writeOffset == 0 -> sobrescribe completamente (como antes).
+ * - Si 0 < writeOffset < inode.size -> sobrescribe a partir de ese offset.
+ * - Si writeOffset == inode.size -> append.
+ * - Si writeOffset > inode.size -> rellena hueco con ceros y luego escribe.
+ */
+public void writeDataToInode(int ino, byte[] data, int writeOffset) throws Exception {
+    if (ino < 0 || ino >= inodes.length) throw new IllegalArgumentException("inode inválido");
+    Inode inode = inodes[ino];
+    if (inode == null) throw new Exception("inode no existe");
+    if (inode.isDirectory) throw new Exception("No puede escribir sobre un directorio");
 
-        // 1) Liberar bloques previos del inode (si existían)
-        freeBlocksOfInode(inode);
+    int blockSize = sb.blockSize;
 
-        int blockSize = sb.blockSize;
-        int requiredBlocks = (data.length + blockSize - 1) / blockSize;
-        int directCap = inode.direct.length;
-        int entriesPerIndirectBlock = blockSize / 4;
+    // 1) Leer contenido existente si es necesario (para append/offset)
+    byte[] finalData;
+    if (writeOffset == 0) {
+        // sobrescribir desde cero: finalData = data
+        finalData = data;
+    } else {
+        byte[] existing = readDataFromInode(ino); // retorna inode.size bytes
+        int newSize = Math.max(existing.length, writeOffset + data.length);
+        finalData = new byte[newSize];
 
-        int offset = 0;
-        // 2) Llenar directos
-        int i = 0;
-        for (; i < Math.min(requiredBlocks, directCap); i++) {
-            int b = allocateBlock(); // b = bloque absoluto
+        // copiar lo existente hasta el punto requerido
+        System.arraycopy(existing, 0, finalData, 0, existing.length);
+
+        // si writeOffset > existing.length, la región intermedia queda en 0s (ya lo es)
+
+        // copiar los nuevos bytes en la posición writeOffset
+        System.arraycopy(data, 0, finalData, writeOffset, data.length);
+    }
+
+    // 2) Liberar bloques previos del inode (si existían)
+    freeBlocksOfInode(inode);
+
+    // 3) Calcular bloques requeridos y escribir en disco (directos + indirecto)
+    int requiredBlocks = (finalData.length + blockSize - 1) / blockSize;
+    int directCap = inode.direct.length;
+    int entriesPerIndirectBlock = blockSize / 4;
+
+    int offset = 0;
+    int i = 0;
+    for (; i < Math.min(requiredBlocks, directCap); i++) {
+        int b = allocateBlock(); // b = bloque absoluto
+        byte[] block = new byte[blockSize];
+        int toCopy = Math.min(blockSize, finalData.length - offset);
+        System.arraycopy(finalData, offset, block, 0, toCopy);
+        disk.writeBlock(b, block);
+        inode.direct[i] = b;
+        offset += toCopy;
+    }
+
+    // indirecto simple si hace falta
+    if (i < requiredBlocks) {
+        int indirectBlock = allocateBlock();
+        inode.indirect = indirectBlock;
+
+        int[] ptrs = new int[entriesPerIndirectBlock];
+        Arrays.fill(ptrs, -1);
+
+        int j = 0;
+        for (; i < requiredBlocks; i++, j++) {
+            int b = allocateBlock();
+            ptrs[j] = b;
             byte[] block = new byte[blockSize];
-            int toCopy = Math.min(blockSize, data.length - offset);
-            System.arraycopy(data, offset, block, 0, toCopy);
-            disk.writeBlock(b, block); // escribir en bloque absoluto
-            inode.direct[i] = b;
+            int toCopy = Math.min(blockSize, finalData.length - offset);
+            System.arraycopy(finalData, offset, block, 0, toCopy);
+            disk.writeBlock(b, block);
             offset += toCopy;
         }
 
-        // 3) Si faltan, usar indirecto simple
-        if (i < requiredBlocks) {
-            // asignar bloque de índice (almacena ints con punteros absolutos)
-            int indirectBlock = allocateBlock();
-            inode.indirect = indirectBlock;
-
-            int[] ptrs = new int[entriesPerIndirectBlock];
-            Arrays.fill(ptrs, -1);
-
-            int j = 0;
-            for (; i < requiredBlocks; i++, j++) {
-                int b = allocateBlock();
-                ptrs[j] = b;
-                byte[] block = new byte[blockSize];
-                int toCopy = Math.min(blockSize, data.length - offset);
-                System.arraycopy(data, offset, block, 0, toCopy);
-                disk.writeBlock(b, block);
-                offset += toCopy;
-            }
-
-            // escribir ptrs al bloque indirecto (serializar ints)
-            ByteBuffer bb = ByteBuffer.allocate(blockSize);
-            for (int k = 0; k < ptrs.length; k++) bb.putInt(ptrs[k]);
-            disk.writeBlock(indirectBlock, bb.array());
-        }
-
-        // 4) actualizar tamaño y timestamps
-        inode.size = data.length;
-        inode.mtime = System.currentTimeMillis();
-        // persistir inodo
-        saveInodes();
+        // Serializar punteros al bloque indirecto (resto quedará como -1 -> 0xFF..)
+        ByteBuffer bb = ByteBuffer.allocate(blockSize);
+        for (int k = 0; k < ptrs.length; k++) bb.putInt(ptrs[k]);
+        disk.writeBlock(indirectBlock, bb.array());
     }
+
+    // 4) actualizar tamaño y timestamps
+    inode.size = finalData.length;
+    inode.mtime = System.currentTimeMillis();
+
+    // persistir inodo
+    saveInodes();
+}
+
+/** Conveniencia: comportamiento antiguo (sobrescribe) */
+public void writeDataToInode(int ino, byte[] data) throws Exception {
+    writeDataToInode(ino, data, 0);
+}
 
     // libera todos los bloques asociados a un inode (directos + indirecto)
     private void freeBlocksOfInode(Inode inode) throws Exception {
@@ -840,6 +885,117 @@ public class File_System implements File_System_API {
         else req |= 2;             // write si es para modificar (crear/borrar)
         return checkPermission(inode, req, currentUser, currentGroup);
     }
+    
+    public String findPathByName(String targetName) throws Exception {
+        return recursiveFind("/", getInodeNumberFromPath("/"), targetName);
+    }
+
+    private String recursiveFind(String currentPath, int currentInode, String targetName) throws Exception {
+        List<DirectoryEntry> entries = readDirectory(currentInode);
+
+        for (DirectoryEntry e : entries) {
+            if (e.name.equals(".") || e.name.equals("..")) continue;
+
+            String fullPath = currentPath.equals("/") ? "/" + e.name : currentPath + "/" + e.name;
+
+            // 🎯 Encontrado
+            if (e.name.equals(targetName)) {
+                return fullPath;
+            }
+
+            // Si es directorio, buscar dentro
+            Inode child = inodes[e.inode];
+            if (child.isDirectory) {
+                String found = recursiveFind(fullPath, e.inode, targetName);
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+    
+    public void openFile(String path, int user, int group) throws Exception {
+        int ino = getInodeNumberFromPath(path);
+        Inode inode = inodes[ino];
+
+        if (!checkPermission(inode, 4, user, group)) // 4 = read
+            throw new Exception("No tiene permiso para leer este archivo");
+
+        if (inode.isDirectory)
+            throw new Exception("No se puede abrir un directorio");
+
+        // Obtener contenido
+        byte[] data = readFile(path);
+
+        // Crear archivo temporal
+        File temp = File.createTempFile("fs_edit_", ".txt");
+        temp.deleteOnExit();
+
+        // Guardarlo en disco
+        try (FileOutputStream out = new FileOutputStream(temp)) {
+            out.write(data);
+        }
+
+        // Abrir con editor del SO
+        Desktop.getDesktop().open(temp);
+
+        // Registrar
+        openedExternalFiles.put(path,
+            new TempOpenFile(ino, temp)
+        );
+
+        System.out.println("Archivo abierto externamente: " + temp.getAbsolutePath());
+    }
+    
+    public void closeFile(String path, int user, int group) throws Exception {
+        TempOpenFile f = openedExternalFiles.get(path);
+        if (f == null || !f.isOpen)
+            throw new Exception("El archivo no está abierto");
+
+        // Leer el archivo temporal (modificado por el usuario)
+        byte[] newData = Files.readAllBytes(f.tempFile.toPath());
+
+        // Guardarlo en el FS
+        writeFile(path, newData, user, group);
+
+        // Cerrar
+        f.isOpen = false;
+        openedExternalFiles.remove(path);
+
+        System.out.println("Archivo cerrado y cambios guardados.");
+    }
+    
+    public void viewFCB(String path) throws Exception {
+        int ino = getInodeNumberFromPath(path);
+        Inode inode = inodes[ino];
+
+        System.out.println("=== FCB de " + path + " ===");
+        System.out.println("Nombre: " + path);
+        System.out.println("Inode: " + ino);
+        System.out.println("Dueño: " + inode.owner);
+        System.out.println("Grupo: " + inode.group);
+        System.out.println("Tamaño: " + inode.size + " bytes");
+        //System.out.println("Direct blocks: " + Arrays.toString(inode.directBlocks));
+       // System.out.println("Indirect block: " + inode.indirectBlock);
+        System.out.println("Permisos: " + inode.permissions);
+        System.out.println("¿Abierto?: " + openedExternalFiles.containsKey(path));
+    }
+    
+    /*
+    public void infoFS() {
+        int used = bitmap.countUsedBlocks();
+        int total = bitmap.totalBlocks();
+
+        System.out.println("Nombre del FileSystem: " + this.fsName);
+        System.out.println("Tamaño total: " + (total * blockSize) + " bytes");
+        System.out.println("Espacio utilizado: " + (used * blockSize) + " bytes");
+        System.out.println("Disponible: " + ((total - used) * blockSize) + " bytes");
+    }
+*/
+
+
+
+
+
 
 
 }
