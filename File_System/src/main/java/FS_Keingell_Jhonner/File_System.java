@@ -823,7 +823,7 @@ public class File_System implements File_System_API {
     }
 
     
-    private boolean checkPermission(Inode inode, int requiredPerm, int currentUser, int currentGroup) {
+    public boolean checkPermission(Inode inode, int requiredPerm, int currentUser, int currentGroup) {
         int perm = inode.permissions;
         int ownerPerm = (perm / 100) % 10;
         int groupPerm = (perm / 10) % 10;

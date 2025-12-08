@@ -81,6 +81,7 @@ public class CommandShell {
         System.out.println(" exit                  - salir del shell");
         System.out.println(" useradd <username>    - crea usuario (root required)");
         System.out.println(" groupadd <groupname>  - crea grupo (root required)");
+        System.out.println(" usermod <users> <groupname>  - asigna usuarios a un grupo (root required)");
         System.out.println(" passwd <username>     - cambiar contraseña (root o el propio usuario)");
         System.out.println(" su [username]         - cambiar usuario (sin args -> root)");
         System.out.println(" whoami                - muestra usuario actual y full name");
@@ -99,6 +100,7 @@ public class CommandShell {
         System.out.println(" chgrp [-R] group path - cambia grupo (solo root)");
         System.out.println(" chmod perms path      - cambia permisos (ej: 755)");
         System.out.println(" openFile filename     - abre archivo (registra en shell)");
+        System.out.println(" note filename         - permite editar un archivo");
         System.out.println(" closeFile filename    - cierra archivo (registra en shell)");
         System.out.println(" viewFCB filename      - muestra FCB / metadatos del archivo");
         System.out.println(" infoFS                - información del filesystem (tamaños, usado, libre)");
@@ -119,6 +121,7 @@ public class CommandShell {
             case "exit": cmdExit(args); break;
             case "useradd": cmdUseradd(args); break;
             case "groupadd": cmdGroupadd(args); break;
+            case "usermod": cmdUsermod(args); break;
             case "passwd": cmdPasswd(args); break;
             case "su": cmdSu(args); break;
             case "whoami": cmdWhoami(args); break;
@@ -138,6 +141,7 @@ public class CommandShell {
             case "chmod": cmdChmod(args); break;
             case "openFile": cmdOpenFile(args); break;
             case "closeFile": cmdCloseFile(args); break;
+            case "note": cmdNote(args); break;
             case "viewFCB": cmdViewFCB(args); break;
             case "infoFS": cmdInfoFS(args); break;
             default:
@@ -346,6 +350,54 @@ public class CommandShell {
             System.out.println("groupadd error: " + e.getMessage());
         }
     }
+    
+    Map<String, Set<String>> userGroups = new HashMap<>();
+    
+    private void cmdUsermod(String[] args) {
+        try {
+            if (args.length < 2) {
+                System.out.println("Uso: usermod <user1> [user2 ... userN] <groupname>");
+                return;
+            }
+
+            if (currentUser != 0) {
+                System.out.println("Solo root puede modificar usuarios.");
+                return;
+            }
+
+            // El último argumento es el grupo
+            String groupname = args[args.length - 1].trim();
+            if (!groupMap.containsKey(groupname)) {
+                System.out.println("Grupo no existe: " + groupname);
+                return;
+            }
+
+            // Los argumentos anteriores son los usuarios
+            for (int i = 0; i < args.length - 1; i++) {
+                String username = args[i].trim();
+                if (!userMap.containsKey(username)) {
+                    System.out.println("Usuario no existe: " + username);
+                    continue;
+                }
+
+                // Inicializar set de grupos si no existe
+                userGroups.putIfAbsent(username, new HashSet<>());
+
+                if (userGroups.get(username).contains(groupname)) {
+                    System.out.println("Usuario " + username + " ya pertenece al grupo " + groupname);
+                } else {
+                    userGroups.get(username).add(groupname);
+                    System.out.println("Usuario " + username + " agregado al grupo " + groupname);
+                }
+            }
+
+            // Guardar cambios en /etc
+            persistUsersAndGroups();
+
+        } catch (Exception e) {
+            System.out.println("usermod error: " + e.getMessage());
+        }
+    }
 
     private void cmdPasswd(String[] args) {
         try {
@@ -375,6 +427,71 @@ public class CommandShell {
         } catch (Exception e) {
             System.out.println("passwd error: " + e.getMessage());
             e.printStackTrace(System.out);
+        }
+    }
+    
+    private void cmdNote(String[] args) {
+        if (args.length != 1) {
+            System.out.println("Uso: note <archivo>");
+            return;
+        }
+        if (fs == null) {
+            System.out.println("Filesystem no montado.");
+            return;
+        }
+
+        String path = resolvePath(args[0]);
+
+        try {
+            int inodeNum = fs.getInodeNumberFromPath(path);
+            Inode inode = fs.inodes[inodeNum];
+
+            // Verificar permisos de escritura (2 = write)
+            if (!fs.checkPermission(inode, 2, currentUser, currentGroup)) {
+                System.out.println("Permiso denegado: no se puede editar " + path);
+                return;
+            }
+
+            // Leer contenido actual del archivo (si existe)
+            byte[] data = fs.readFile(path);
+            String content = data != null ? new String(data, StandardCharsets.UTF_8) : "";
+
+            // Buffer para editar
+            StringBuilder editorBuffer = new StringBuilder();
+            editorBuffer.append(content);
+
+            System.out.println("Editando " + path + " (Escribe ':exit' en una nueva línea para terminar)");
+            System.out.println("=== Contenido actual ===");
+            System.out.println(content);
+            System.out.println("=======================");
+
+            BufferedReader reader = new BufferedReader(new InputStreamReader(System.in));
+            String line;
+
+            while (true) {
+                System.out.print("> ");
+                line = reader.readLine();
+                if (line == null) break;
+
+                if (line.trim().equals(":exit")) {
+                    break;
+                }
+
+                editorBuffer.append(line).append("\n");
+            }
+
+            // Preguntar si guardar cambios
+            System.out.print("Guardar cambios? (s/n): ");
+            String resp = reader.readLine();
+            if (resp != null && (resp.equalsIgnoreCase("s") || resp.equalsIgnoreCase("y"))) {
+                fs.writeFile(path, editorBuffer.toString().getBytes(StandardCharsets.UTF_8), currentUser, currentGroup);
+                System.out.println("Archivo guardado: " + path);
+            } else {
+                System.out.println("Cambios descartados.");
+            }
+
+        } catch (Exception e) {
+            System.out.println("note error: " + e.getMessage());
         }
     }
 
@@ -489,8 +606,8 @@ public class CommandShell {
    }
 
     private void cmdRm(String[] args) {
-        if (args.length != 1) {
-            System.out.println("Uso: rm <archivo|directorio>");
+        if (args.length < 1 || args.length > 2) {
+            System.out.println("Uso: rm [-R] <archivo|directorio>");
             return;
         }
 
@@ -499,49 +616,64 @@ public class CommandShell {
             return;
         }
 
-        String path = resolvePath(args[0]);
+        boolean recursive = false;
+        int idx = 0;
+
+        // Detectar flag -R
+        if (args[0].equals("-R") || args[0].equals("-r")) {
+            recursive = true;
+            idx = 1;
+        }
+
+        if (idx >= args.length) {
+            System.out.println("Uso: rm [-R] <archivo|directorio>");
+            return;
+        }
+
+        // Ruta del archivo/directorio
+        String path = resolvePath(args[idx]);
 
         try {
             int inodeNum = fs.getInodeNumberFromPath(path);
             Inode inode = fs.inodes[inodeNum];
 
-            // obtener directorio padre
+            // Obtener directorio padre
             String parent = "/";
-            int idx = path.lastIndexOf('/');
-            if (idx > 0) parent = path.substring(0, idx);
+            int pos = path.lastIndexOf('/');
+            if (pos > 0) parent = path.substring(0, pos);
 
             int parentInodeNum = fs.getInodeNumberFromPath(parent);
             Inode parentInode = fs.inodes[parentInodeNum];
 
-            // PERMISOS: usuario debe poder escribir en el directorio padre
+            // Verificar permisos de escritura sobre el padre
             if (!canWrite(parentInode, currentUser, currentGroup)) {
                 System.out.println("rm: permiso denegado: " + path);
                 return;
             }
 
+            // Si es directorio
             if (inode.isDirectory) {
                 try {
-                    fs.deleteDirectory(path, false, currentUser, currentGroup);
+                    fs.deleteDirectory(path, recursive, currentUser, currentGroup);
                     System.out.println("Directorio eliminado: " + path);
                 } catch (Exception e) {
-                    System.out.println("rm error (" + args[0] + "): " + e.getMessage());
-                    return; // ⭐ MUY IMPORTANTE: NO continuar ni imprimir “eliminado”
+                    System.out.println("rm error: " + e.getMessage());
                 }
-            } else {
-                try {
-                    fs.deleteFile(path, currentUser, currentGroup);
-                    System.out.println("Archivo eliminado: " + path);
-                } catch (Exception e) {
-                    System.out.println("rm error (" + args[0] + "): " + e.getMessage());
-                    return;
-                }
+                return;
+            }
+
+            // Si es archivo
+            try {
+                fs.deleteFile(path, currentUser, currentGroup);
+                System.out.println("Archivo eliminado: " + path);
+            } catch (Exception e) {
+                System.out.println("rm error: " + e.getMessage());
             }
 
         } catch (Exception e) {
-            System.out.println("rm error (" + args[0] + "): " + e.getMessage());
+            System.out.println("rm error: " + e.getMessage());
         }
     }
-
 
     private void cmdMv(String[] args) {
         if (args.length != 2) {
