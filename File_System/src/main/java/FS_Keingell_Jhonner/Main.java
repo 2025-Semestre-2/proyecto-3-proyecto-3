@@ -76,7 +76,12 @@ public class Main {
             System.out.println("Archivo abierto con fd=" + fd);
 
             fs.writeFile("/docs/personal/diario.txt", "Actualizando FS!".getBytes(),inode.owner,inode.group);
+            fs.close("/docs/personal/diario.txt");
             byte[] newData = fs.readFile("/docs/personal/diario.txt");
+            fs.openFile("/docs/personal/diario.txt", inode.owner, inode.group);
+            sleepSeconds(20);
+            fs.closeFile("/docs/personal/diario.txt", inode.owner, inode.group);
+            fs.openFile("/docs/personal/diario.txt", inode.owner, inode.group);
             System.out.println("Contenido leído después de escribir: " + new String(newData));
 
             fs.close("/docs/personal/diario.txt");
@@ -91,6 +96,9 @@ public class Main {
             fs.createFile("/docs/work/proyectos/proyecto2.txt", 1, 1, 644);
 
             System.out.println("Contenido de /docs/work/proyectos:");
+            String p = fs.findPathByName("proyecto1.txt");
+            System.out.println("Encontrado en: " + p);
+
             printDir(fs.listDirectory("/docs/work/proyectos"));
 
             // ---------------------------------------------------------
@@ -125,10 +133,12 @@ public class Main {
             System.out.println("  " + e.name + " → inode " + e.inode);
         }
     }
+    
+    public static void sleepSeconds(int seconds) {
+        try {
+            Thread.sleep(seconds * 1000L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
 }
-
-
-
-
-
-

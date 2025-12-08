@@ -1,8 +1,12 @@
 package FS_Keingell_Jhonner;
 
 import FS_Keingell_Jhonner.Disk.DiskDriver;
+import java.awt.Desktop;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.nio.ByteBuffer;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -26,6 +30,7 @@ public class File_System implements File_System_API {
     public Inode[] inodes;    // tabla de inodes en memoria
     private Map<Integer, OpenFile> openFiles = new HashMap<>();
     private int nextFd = 1;
+    private Map<String, TempOpenFile> openedExternalFiles = new HashMap<>();
 
     public File_System() {}
 
@@ -216,67 +221,59 @@ public class File_System implements File_System_API {
 
 
     @Override
-    public int deleteDirectory(String path, boolean recursive, int currentUser, int currentGroup) {
-        try {
-            int ino = getInodeNumberFromPath(path);
-            Inode inode = inodes[ino];
+    public int deleteDirectory(String path, boolean recursive, int currentUser, int currentGroup) throws Exception {
+        int ino = getInodeNumberFromPath(path);
+        Inode inode = inodes[ino];
 
-            if (!inode.isDirectory)
-                throw new Exception("deleteDirectory: no es un directorio");
+        if (!inode.isDirectory)
+            throw new Exception("deleteDirectory: no es un directorio");
 
-            // 1️⃣ Verificar permisos sobre el directorio que vamos a borrar
-            if (!checkPermission(inode, 2 | 1, currentUser, currentGroup)) // write + execute
-                throw new Exception("Permiso denegado: no se puede eliminar este directorio");
+        // permisos sobre el propio directorio: write + execute
+        if (!checkPermission(inode, 2 | 1, currentUser, currentGroup))
+            throw new Exception("Permiso denegado: no se puede eliminar este directorio");
 
-            List<DirectoryEntry> entries = readDirectory(ino);
-            // eliminar "." y ".."
-            entries.removeIf(e -> e.name.equals(".") || e.name.equals(".."));
+        List<DirectoryEntry> entries = readDirectory(ino);
+        entries.removeIf(e -> e.name.equals(".") || e.name.equals(".."));
 
-            if (!entries.isEmpty() && !recursive)
-                throw new Exception("Directorio no vacío y recursive=false");
+        if (!entries.isEmpty() && !recursive)
+            throw new Exception("Directorio no vacío y recursive=false");
 
-            // 2️⃣ eliminar recursivamente
-            for (DirectoryEntry e : entries) {
-                Inode child = inodes[e.inode];
-
-                if (child.isDirectory) {
-                    deleteDirectory(path + "/" + e.name, true, currentUser, currentGroup);
-                } else {
-                    // chequear permisos antes de eliminar archivo
-                    if (!checkPermission(child, 2, currentUser, currentGroup)) // write
-                        throw new Exception("Permiso denegado para borrar archivo " + e.name);
-
-                    deleteFile(path + "/" + e.name,currentUser, currentGroup);
-                }
+        // eliminar recursivamente por entradas
+        for (DirectoryEntry e : new ArrayList<>(entries)) {
+            Inode child = inodes[e.inode];
+            if (child == null) continue;
+            if (child.isDirectory) {
+                // calcular child path (para errores legibles)
+                String childPath = path.equals("/") ? ("/" + e.name) : (path + "/" + e.name);
+                deleteDirectory(childPath, true, currentUser, currentGroup);
+            } else {
+                String childPath = path.equals("/") ? ("/" + e.name) : (path + "/" + e.name);
+                deleteFile(childPath, currentUser, currentGroup);
             }
-
-            // 3️⃣ liberar inode del directorio
-            freeBlocksOfInode(inode);
-            freeInode(ino);
-
-            // 4️⃣ eliminar entrada del padre
-            String parentPath = path.substring(0, path.lastIndexOf("/"));
-            if (parentPath.isEmpty()) parentPath = "/";
-            String name = path.substring(path.lastIndexOf("/") + 1);
-
-            int parentIno = getInodeNumberFromPath(parentPath);
-            List<DirectoryEntry> parentEntries = readDirectory(parentIno);
-
-            // chequear permisos sobre el directorio padre antes de modificarlo
-            Inode parentInode = inodes[parentIno];
-            if (!checkPermission(parentInode, 2 | 1, currentUser, currentGroup))
-                throw new Exception("Permiso denegado: no se puede modificar el directorio padre");
-
-            parentEntries.removeIf(e -> e.name.equals(name));
-            writeDirectory(parentIno, parentEntries);
-
-            return 0;
-
-        } catch (Exception e) {
-            e.printStackTrace();
-            return -1;
         }
+
+        // liberar inode del directorio
+        freeBlocksOfInode(inode);
+        freeInode(ino);
+
+        // eliminar entrada del padre
+        String parentPath = path.substring(0, path.lastIndexOf("/"));
+        if (parentPath.isEmpty()) parentPath = "/";
+        String name = path.substring(path.lastIndexOf("/") + 1);
+
+        int parentIno = getInodeNumberFromPath(parentPath);
+        List<DirectoryEntry> parentEntries = readDirectory(parentIno);
+
+        Inode parentInode = inodes[parentIno];
+        if (!checkPermission(parentInode, 2 | 1, currentUser, currentGroup))
+            throw new Exception("Permiso denegado: no se puede modificar el directorio padre");
+
+        parentEntries.removeIf(e -> e.name.equals(name));
+        writeDirectory(parentIno, parentEntries);
+
+        return 0;
     }
+
 
     @Override
     public List<DirectoryEntry> listDirectory(String path) {
@@ -291,15 +288,14 @@ public class File_System implements File_System_API {
 
 
     @Override
-    public Inode getInode(String path) {
-        try {
-            int ino = getInodeNumberFromPath(path);
-            return inodes[ino];
-        } catch (Exception e) {
-            e.printStackTrace();
-            return null;
-        }
+    public Inode getInode(String path) throws Exception {
+        int ino = getInodeNumberFromPath(path);
+        Inode inode = inodes[ino];
+        if (inode == null)
+            throw new Exception("Inode no existe para: " + path);
+        return inode;
     }
+
 
     @Override
     public void chmod(String path, int perms) {
@@ -334,17 +330,22 @@ public class File_System implements File_System_API {
         int ino = getInodeNumberFromPath(path);
         Inode inode = inodes[ino];
 
-        // Verificar permisos: al abrir para escribir necesitamos write
-        if (!checkPermission(inode, 2, user, group)) { // 2 = write
+        if (!checkPermission(inode, 2, user, group))
             throw new Exception("Permiso denegado para escribir");
-        }
-        // Si quieres permitir lectura también, podrías chequear 4 (read)
 
         if (inode.isDirectory)
             throw new Exception("No se puede abrir un directorio");
 
         int fd = nextFd++;
-        openFiles.put(fd, new OpenFile(ino)); // aquí usamos el constructor con buffer
+
+        OpenFile of = new OpenFile(ino);
+
+        // Cargar contenido existente al buffer, así la edición reemplaza bien
+        byte[] oldContent = readDataFromInode(ino);
+        if (oldContent != null)
+            of.buffer.write(oldContent);
+
+        openFiles.put(fd, of);
         return fd;
     }
 
@@ -562,43 +563,48 @@ public class File_System implements File_System_API {
     }
 
     public List<DirectoryEntry> readDirectory(int inodeNumber) throws Exception {
-        if (sb == null) throw new IllegalStateException("FS no montado");
+        if (sb == null) 
+            throw new IllegalStateException("FS no montado.");
+
         Inode ino = inodes[inodeNumber];
-        if (ino == null) throw new Exception("inode no existe");
-        if (!ino.isDirectory) throw new Exception("Inode " + inodeNumber + " no es directorio");
+        if (ino == null)
+            throw new Exception("Inode no existe.");
+
+        if (!ino.isDirectory)
+            throw new Exception("No es un directorio: inode " + inodeNumber);
 
         List<DirectoryEntry> list = new ArrayList<>();
         int block = ino.direct[0];
-        if (block < 0) return list; // vacío
+
+        if (block < 0) return list; // directorio vacío
 
         byte[] data = disk.readBlock(block);
         int offset = 0;
         int blockSize = sb.blockSize;
 
-        while (offset + 2 <= blockSize) {  // al menos cabe nameLen
-            if (offset + 2 > blockSize) break;
+        while (offset + 2 <= blockSize) {
+
             ByteBuffer bb = ByteBuffer.wrap(data);
             bb.position(offset);
 
             int nameLen = bb.getShort() & 0xFFFF;
-            if (nameLen == 0) break; // fin
+            if (nameLen == 0) break;
 
-            // validar límites
-            if (offset + 2 + nameLen + 4 > blockSize) {
-                System.out.println("Entrada corrupta o fuera de rango. Fin del directorio.");
-                break;
-            }
+            if (offset + 2 + nameLen + 4 > blockSize)
+                break; // entrada corrupta → cortar suavemente
 
             byte[] nameBytes = new byte[nameLen];
             bb.get(nameBytes);
             int inode = bb.getInt();
 
             list.add(new DirectoryEntry(new String(nameBytes, "UTF-8"), inode));
+
             offset += 2 + nameLen + 4;
         }
 
         return list;
     }
+
 
     // -------------------------
     // BITMAP helpers (usa Bitmap objeto)
@@ -779,28 +785,25 @@ public class File_System implements File_System_API {
     
     public int getInodeNumberFromPath(String path) throws Exception {
         if (path == null || path.isEmpty())
-            throw new Exception("Path vacío");
+            throw new Exception("Path vacío.");
 
         if (!path.startsWith("/"))
-            throw new Exception("Solo se soportan rutas absolutas por ahora.");
+            throw new Exception("Solo se soportan rutas absolutas.");
 
-        // case especial: root
-        if (path.equals("/")) return 0;
+        if (path.equals("/"))
+            return 0; // root
 
-        // dividir la ruta
         String[] parts = path.split("/");
         int currentInode = 0; // root
 
-        // recorrer componentes de la ruta
         for (int i = 1; i < parts.length; i++) {
             String name = parts[i].trim();
             if (name.isEmpty()) continue;
 
             Inode curr = inodes[currentInode];
             if (curr == null || !curr.isDirectory)
-                throw new Exception("El path atraviesa un nodo no directorio");
+                throw new Exception("Ruta inválida: '" + name + "' no es un directorio.");
 
-            // leer carpetas dentro del current
             List<DirectoryEntry> entries = readDirectory(currentInode);
 
             boolean found = false;
@@ -813,11 +816,12 @@ public class File_System implements File_System_API {
             }
 
             if (!found)
-                throw new Exception("No existe '"+ name +"' en el path: " + path);
+                throw new Exception("No existe: " + name + " en " + path);
         }
 
         return currentInode;
     }
+
     
     private boolean checkPermission(Inode inode, int requiredPerm, int currentUser, int currentGroup) {
         int perm = inode.permissions;
@@ -841,6 +845,111 @@ public class File_System implements File_System_API {
         return checkPermission(inode, req, currentUser, currentGroup);
     }
 
+    public String findPathByName(String targetName) throws Exception {
+        return recursiveFind("/", getInodeNumberFromPath("/"), targetName);
+    }
+
+    private String recursiveFind(String currentPath, int currentInode, String targetName) throws Exception {
+        List<DirectoryEntry> entries = readDirectory(currentInode);
+
+        for (DirectoryEntry e : entries) {
+            if (e.name.equals(".") || e.name.equals("..")) continue;
+
+            String fullPath = currentPath.equals("/") ? "/" + e.name : currentPath + "/" + e.name;
+
+            // 🎯 Encontrado
+            if (e.name.equals(targetName)) {
+                return fullPath;
+            }
+
+            // Si es directorio, buscar dentro
+            Inode child = inodes[e.inode];
+            if (child.isDirectory) {
+                String found = recursiveFind(fullPath, e.inode, targetName);
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+    
+    public void openFile(String path, int user, int group) throws Exception {
+        int ino = getInodeNumberFromPath(path);
+        Inode inode = inodes[ino];
+
+        if (!checkPermission(inode, 4, user, group)) // 4 = read
+            throw new Exception("No tiene permiso para leer este archivo");
+
+        if (inode.isDirectory)
+            throw new Exception("No se puede abrir un directorio");
+
+        // Obtener contenido
+        byte[] data = readFile(path);
+
+        // Crear archivo temporal
+        File temp = File.createTempFile("fs_edit_", ".txt");
+        temp.deleteOnExit();
+
+        // Guardarlo en disco
+        try (FileOutputStream out = new FileOutputStream(temp)) {
+            out.write(data);
+        }
+
+        // Abrir con editor del SO
+        Desktop.getDesktop().open(temp);
+
+        // Registrar
+        openedExternalFiles.put(path,
+            new TempOpenFile(ino, temp)
+        );
+
+        System.out.println("Archivo abierto externamente: " + temp.getAbsolutePath());
+    }
+    
+    public void closeFile(String path, int user, int group) throws Exception {
+        TempOpenFile f = openedExternalFiles.get(path);
+        if (f == null || !f.isOpen)
+            throw new Exception("El archivo no está abierto");
+
+        // Leer el archivo temporal (modificado por el usuario)
+        byte[] newData = Files.readAllBytes(f.tempFile.toPath());
+
+        // Guardarlo en el FS
+        writeFile(path, newData, user, group);
+
+        // Cerrar
+        f.isOpen = false;
+        openedExternalFiles.remove(path);
+
+        System.out.println("Archivo cerrado y cambios guardados.");
+    }
+    
+    public void viewFCB(String path) throws Exception {
+        int ino = getInodeNumberFromPath(path);
+        Inode inode = inodes[ino];
+
+        System.out.println("=== FCB de " + path + " ===");
+        System.out.println("Nombre: " + path);
+        System.out.println("Inode: " + ino);
+        System.out.println("Dueño: " + inode.owner);
+        System.out.println("Grupo: " + inode.group);
+        System.out.println("Tamaño: " + inode.size + " bytes");
+        //System.out.println("Direct blocks: " + Arrays.toString(inode.directBlocks));
+       // System.out.println("Indirect block: " + inode.indirectBlock);
+        System.out.println("Permisos: " + inode.permissions);
+        System.out.println("¿Abierto?: " + openedExternalFiles.containsKey(path));
+    }
+    
+    /*
+    public void infoFS() {
+        int used = bitmap.countUsedBlocks();
+        int total = bitmap.totalBlocks();
+
+        System.out.println("Nombre del FileSystem: " + this.fsName);
+        System.out.println("Tamaño total: " + (total * blockSize) + " bytes");
+        System.out.println("Espacio utilizado: " + (used * blockSize) + " bytes");
+        System.out.println("Disponible: " + ((total - used) * blockSize) + " bytes");
+    }
+*/
 
 }
 
